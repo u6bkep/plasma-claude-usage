@@ -54,6 +54,10 @@
             <label>Show top model weekly usage in panel</label>
             <default>false</default>
         </entry>
+        <entry name="showStatus" type="Bool">
+            <label>Show Claude service status (status.claude.com) issues</label>
+            <default>true</default>
+        </entry>
         <entry name="baseUrl" type="String">
             <label>Custom API base URL (leave empty to use ~/.claude/.credentials.json)</label>
             <default></default>

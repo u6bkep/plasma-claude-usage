@@ -96,6 +96,20 @@ PlasmoidItem {
         ? root.rateLimitRetryMs + 60000
         : Math.max(Plasmoid.configuration.refreshInterval || 1, 1) * 60000 * 3
 
+    // Claude status page state (from status.claude.com). This is global/public
+    // data — the same for every account — so it lives in ONE shared cache file
+    // (see statusCacheFilePath) that all widget instances read, and only whichever
+    // instance finds the cache stale actually hits the network.
+    property string statusIndicator: "none"   // none | minor | major | critical | maintenance
+    property string statusDescription: ""
+    property var statusIncidents: []           // [{name, impact, status, shortlink}]
+    property double statusLastFetch: 0
+    readonly property bool statusHasIssue: root.statusIndicator !== "none" && root.statusIndicator !== ""
+    // Claude's status page is irrelevant to a Codex (OpenAI) instance.
+    readonly property bool statusEnabled: Plasmoid.configuration.showStatus !== false && !root.isCodex
+    readonly property string statusCacheFilePath: "$HOME/.local/share/claude-status-cache.json"
+    readonly property int statusTtlMs: 120000  // one network poll per machine per 2 min, shared
+
     // Low power mode and slow polling state
     property bool inLowPowerMode: false
     property bool inSlowPollingMode: false
@@ -207,6 +221,136 @@ PlasmoidItem {
             // Advance the time-progress ring/marker (elapsed fraction grows each minute).
             root.minuteTick++
         }
+    }
+
+    // === Claude status page (status.claude.com) ===
+    // Severity → theme color for the panel badge and popup banner.
+    function statusColor(indicator) {
+        if (indicator === "critical" || indicator === "major")
+            return Kirigami.Theme.negativeTextColor
+        if (indicator === "maintenance")
+            return Kirigami.Theme.highlightColor
+        return Kirigami.Theme.neutralTextColor  // minor / anything else
+    }
+
+    // Shared-cache writer/reader. Any instance may write; all read the same file.
+    Plasma5Support.DataSource {
+        id: statusCacheWriter
+        engine: "executable"
+        connectedSources: []
+        onNewData: function(sourceName, data) { disconnectSource(sourceName) }
+    }
+
+    Plasma5Support.DataSource {
+        id: statusCacheReader
+        engine: "executable"
+        connectedSources: []
+        onNewData: function(sourceName, data) {
+            var stdout = (data["stdout"] || "").trim()
+            disconnectSource(sourceName)
+            var age = Number.POSITIVE_INFINITY
+            if (stdout.length > 5) {
+                try {
+                    var cache = JSON.parse(stdout)
+                    age = Date.now() - (cache.timestamp || 0)
+                    // Apply whatever the cache holds so the UI reflects the latest
+                    // known state even when it's this instance's turn to refresh.
+                    root.statusIndicator = cache.indicator || "none"
+                    root.statusDescription = cache.description || ""
+                    root.statusIncidents = cache.incidents || []
+                    root.statusLastFetch = cache.timestamp || 0
+                } catch (e) {
+                    console.log("Claude Usage: Status cache parse error:", e)
+                    age = Number.POSITIVE_INFINITY
+                }
+            }
+            // Cooperative TTL: only the instance that sees stale/absent cache polls.
+            if (age > root.statusTtlMs)
+                fetchStatus()
+        }
+    }
+
+    function saveStatusCache() {
+        var cache = {
+            indicator: root.statusIndicator,
+            description: root.statusDescription,
+            incidents: root.statusIncidents,
+            timestamp: root.statusLastFetch
+        }
+        var json = JSON.stringify(cache)
+        statusCacheWriter.connectSource("echo '" + json.replace(/'/g, "'\\''") + "' > " + root.statusCacheFilePath)
+    }
+
+    // Step 1: tiny status.json (~200 bytes) for the overall indicator.
+    function fetchStatus() {
+        var xhr = new XMLHttpRequest()
+        xhr.open("GET", "https://status.claude.com/api/v2/status.json")
+        xhr.setRequestHeader("User-Agent", root.userAgent)
+        xhr.onreadystatechange = function() {
+            if (xhr.readyState !== XMLHttpRequest.DONE)
+                return
+            if (xhr.status !== 200) {
+                console.log("Claude Usage: Status fetch failed:", xhr.status)
+                return  // keep last known status; try again next tick
+            }
+            try {
+                var data = JSON.parse(xhr.responseText)
+                var indicator = (data.status && data.status.indicator) || "none"
+                root.statusIndicator = indicator
+                root.statusDescription = (data.status && data.status.description) || ""
+                if (indicator !== "none") {
+                    // Step 2: pull incident details only when something is wrong.
+                    fetchStatusIncidents()
+                } else {
+                    root.statusIncidents = []
+                    root.statusLastFetch = Date.now()
+                    saveStatusCache()
+                }
+            } catch (e) {
+                console.log("Claude Usage: Status parse error:", e)
+            }
+        }
+        xhr.send()
+    }
+
+    // Step 2: unresolved incidents (only fetched when the indicator isn't "none").
+    function fetchStatusIncidents() {
+        var xhr = new XMLHttpRequest()
+        xhr.open("GET", "https://status.claude.com/api/v2/incidents/unresolved.json")
+        xhr.setRequestHeader("User-Agent", root.userAgent)
+        xhr.onreadystatechange = function() {
+            if (xhr.readyState !== XMLHttpRequest.DONE)
+                return
+            var incidents = []
+            if (xhr.status === 200) {
+                try {
+                    var list = (JSON.parse(xhr.responseText).incidents) || []
+                    for (var i = 0; i < list.length; i++) {
+                        incidents.push({
+                            name: list[i].name || "",
+                            impact: list[i].impact || "none",
+                            status: list[i].status || "",
+                            shortlink: list[i].shortlink || ""
+                        })
+                    }
+                } catch (e) {
+                    console.log("Claude Usage: Incidents parse error:", e)
+                }
+            }
+            root.statusIncidents = incidents
+            root.statusLastFetch = Date.now()
+            saveStatusCache()
+        }
+        xhr.send()
+    }
+
+    // Read the shared cache each minute; the reader decides whether to poll.
+    Timer {
+        id: statusTimer
+        interval: 60000
+        running: root.statusEnabled
+        repeat: true
+        onTriggered: statusCacheReader.connectSource("cat " + root.statusCacheFilePath + " 2>/dev/null")
     }
 
     // Token watcher - polls credentials file during rate limit to detect token refresh
@@ -755,6 +899,22 @@ PlasmoidItem {
                     anchors.rightMargin: -2
                     anchors.bottomMargin: -2
                 }
+
+                // Claude status badge: colored dot (top-right) when status.claude.com
+                // reports an active incident. Severity sets the color.
+                Rectangle {
+                    visible: root.statusEnabled && root.statusHasIssue
+                    width: 8
+                    height: 8
+                    radius: 4
+                    color: root.statusColor(root.statusIndicator)
+                    border.width: 1
+                    border.color: Kirigami.Theme.backgroundColor
+                    anchors.right: parent.right
+                    anchors.top: parent.top
+                    anchors.rightMargin: -2
+                    anchors.topMargin: -2
+                }
             }
 
             // Error state (non-token errors)
@@ -1120,6 +1280,61 @@ PlasmoidItem {
                         text: root.planName
                         font.pixelSize: Kirigami.Theme.smallFont.pixelSize
                         color: Kirigami.Theme.highlightedTextColor
+                    }
+                }
+            }
+
+            // Claude status page banner — shown when status.claude.com reports an
+            // active incident. Lists each unresolved incident by name + state.
+            Rectangle {
+                visible: root.statusEnabled && root.statusHasIssue
+                Layout.fillWidth: true
+                Layout.preferredHeight: statusColumn.implicitHeight + Kirigami.Units.largeSpacing
+                radius: 5
+                color: Kirigami.Theme.neutralBackgroundColor
+
+                ColumnLayout {
+                    id: statusColumn
+                    anchors.fill: parent
+                    anchors.margins: Kirigami.Units.smallSpacing
+                    spacing: Kirigami.Units.smallSpacing / 2
+
+                    RowLayout {
+                        Layout.fillWidth: true
+                        spacing: Kirigami.Units.smallSpacing
+                        Rectangle {
+                            width: 8; height: 8; radius: 4
+                            Layout.alignment: Qt.AlignVCenter
+                            color: root.statusColor(root.statusIndicator)
+                        }
+                        PlasmaComponents.Label {
+                            text: root.statusDescription !== "" ? root.statusDescription : i18n.tr("Service issue")
+                            color: root.statusColor(root.statusIndicator)
+                            font.bold: true
+                            Layout.fillWidth: true
+                            wrapMode: Text.WordWrap
+                        }
+                    }
+
+                    Repeater {
+                        model: root.statusIncidents
+                        PlasmaComponents.Label {
+                            required property var modelData
+                            Layout.fillWidth: true
+                            text: "• " + modelData.name
+                                + (modelData.status ? " (" + modelData.status + ")" : "")
+                            font.pixelSize: Kirigami.Theme.smallFont.pixelSize
+                            wrapMode: Text.WordWrap
+                        }
+                    }
+
+                    PlasmaComponents.Label {
+                        visible: root.statusIncidents.length === 0
+                        text: i18n.tr("See status.claude.com for details")
+                        font.pixelSize: Kirigami.Theme.smallFont.pixelSize
+                        opacity: 0.8
+                        Layout.fillWidth: true
+                        wrapMode: Text.WordWrap
                     }
                 }
             }
@@ -1874,6 +2089,8 @@ PlasmoidItem {
         var iconSource = Qt.resolvedUrl("../icons/claude-usage-widget.svg").toString().replace("file://", "")
         iconInstaller.connectSource("bash -c 'ICON_DIR=${XDG_DATA_HOME:-$HOME/.local/share}/icons/hicolor/scalable/apps && mkdir -p $ICON_DIR && cp \"" + iconSource + "\" $ICON_DIR/claude-usage-widget.svg && chmod 644 $ICON_DIR/claude-usage-widget.svg 2>/dev/null'")
         cacheReader.connectSource("cat " + root.cacheFilePath + " 2>/dev/null")
+        if (root.statusEnabled)
+            statusCacheReader.connectSource("cat " + root.statusCacheFilePath + " 2>/dev/null")
         loadCredentials()
     }
 

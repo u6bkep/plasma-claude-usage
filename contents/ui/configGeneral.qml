@@ -28,6 +28,7 @@ KCM.SimpleKCM {
     property bool cfg_showSession
     property bool cfg_showWeekly
     property bool cfg_showTopModel
+    property bool cfg_showStatus
     property string cfg_baseUrl
     property string cfg_apiKey
     property double cfg_backgroundOpacity
@@ -267,6 +268,14 @@ KCM.SimpleKCM {
             text: tr("Top model")
             checked: cfg_showTopModel
             onCheckedChanged: cfg_showTopModel = checked
+        }
+
+        QQC2.CheckBox {
+            visible: cfg_provider !== "codex"
+            Kirigami.FormData.label: tr("Service status:")
+            text: tr("Show status.claude.com issues")
+            checked: cfg_showStatus
+            onCheckedChanged: cfg_showStatus = checked
         }
 
         RowLayout {
