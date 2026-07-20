@@ -96,6 +96,16 @@ PlasmoidItem {
         ? root.rateLimitRetryMs + 60000
         : Math.max(Plasmoid.configuration.refreshInterval || 1, 1) * 60000 * 3
 
+    // Effective poll interval (honors slow-polling mode), and the cooperative
+    // freshness window derived from it. coopTtlMs sits a hair under the interval
+    // so the owning instance still refreshes on its own tick, while a second
+    // instance — or the other machine once the synced cache arrives — sees fresh
+    // data and skips the network hit. Floor keeps it sane for tiny intervals.
+    readonly property int effectiveRefreshMs: (root.inSlowPollingMode
+        ? Math.max(Plasmoid.configuration.slowPollingInterval || 5, 1)
+        : Math.max(Plasmoid.configuration.refreshInterval || 5, 1)) * 60000
+    readonly property int coopTtlMs: Math.max(root.effectiveRefreshMs - 30000, 30000)
+
     // Claude status page state (from status.claude.com). This is global/public
     // data — the same for every account — so it lives in ONE shared cache file
     // (see statusCacheFilePath) that all widget instances read, and only whichever
@@ -126,16 +136,22 @@ PlasmoidItem {
     // pointed at different accounts don't overwrite each other's data. Keyed on
     // the *configured* strings (base URL or credentials folder), never resolved
     // paths — the user's Claude folders may symlink into each other internally
-    // (e.g. ~/.klaude/cache -> ~/.claude/cache), so resolving symlinks or writing
-    // the cache inside the Claude folder itself could merge two accounts again.
-    // The file lives in ~/.local/share, outside any Claude folder, for the same reason.
+    // (e.g. ~/.klaude/cache -> ~/.claude/cache). Because the cacheSourceId is baked
+    // into the *filename*, two symlinked account folders still land on distinct
+    // files even if they resolve to the same physical directory — no merge.
     readonly property string cacheSourceId: {
         if (root.isCodex)
             return ("codex-" + codexBaseFolder).replace(/[^A-Za-z0-9._-]/g, "_")
         var configuredUrl = (Plasmoid.configuration.baseUrl || "").trim()
         return ("claude-" + (configuredUrl ? configuredUrl : claudeBaseFolder)).replace(/[^A-Za-z0-9._-]/g, "_")
     }
-    readonly property string cacheFilePath: "$HOME/.local/share/claude-usage-cache-" + cacheSourceId + ".json"
+    // The cache lives inside the provider's config folder (~/.claude or ~/.codex),
+    // which the user syncs between machines. That makes it a shared coordination
+    // point: same-account instances on either computer read one file, so only
+    // whichever instance sees a stale cache actually hits the aggressively
+    // rate-limited usage endpoint (see coopRefresh / coopTtlMs).
+    readonly property string cacheDir: (root.isCodex ? codexBaseFolder : claudeBaseFolder) + "/.plasma-usage-widget"
+    readonly property string cacheFilePath: cacheDir + "/usage-cache-" + cacheSourceId + ".json"
 
     // Cache writer - saves last successful data to file
     Plasma5Support.DataSource {
@@ -145,7 +161,10 @@ PlasmoidItem {
         onNewData: function(sourceName, data) { disconnectSource(sourceName) }
     }
 
-    // Cache reader - loads cached data on startup
+    // Cache reader - shared coordination point for cooperative polling. Reached
+    // via coopRefresh() on every automatic tick: it applies any fresher cached
+    // data for display, then decides whether THIS instance should hit the network
+    // (cache stale) or stand down (another instance/machine refreshed recently).
     Plasma5Support.DataSource {
         id: cacheReader
         engine: "executable"
@@ -154,11 +173,15 @@ PlasmoidItem {
         onNewData: function(sourceName, data) {
             var stdout = (data["stdout"] || "").trim()
             disconnectSource(sourceName)
+            var age = Number.POSITIVE_INFINITY
             if (stdout.length > 10) {
                 try {
                     var cache = JSON.parse(stdout)
-                    var age = Date.now() - (cache.timestamp || 0)
-                    if (age < 86400000) { // less than 24 hours old
+                    age = Date.now() - (cache.timestamp || 0)
+                    // Display cache under 24h, but only when it's newer than what
+                    // we already hold — never downgrade our own fresh fetch, and
+                    // don't flag firsthand data as "from cache".
+                    if (age < 86400000 && (cache.timestamp || 0) > root.lastSuccessTime) {
                         root.sessionUsagePercent = cache.session || 0
                         root.weeklyUsagePercent = cache.weekly || 0
                         root.modelUsages = cache.models || []
@@ -176,12 +199,27 @@ PlasmoidItem {
                         root.lastUpdateTime = cache.timestamp
                         root.lastUpdateFromCache = true
                         root.isStale = age > root.staleThresholdMs
-                        console.log("Claude Usage: Loaded cache, age:", Math.round(age/60000), "min, stale:", root.isStale)
-                    } else {
-                        console.log("Claude Usage: Cache too old, ignoring")
+                        console.log("Claude Usage: Adopted cache, age:", Math.round(age/60000), "min, stale:", root.isStale)
                     }
                 } catch (e) {
                     console.log("Claude Usage: Cache parse error:", e)
+                    age = Number.POSITIVE_INFINITY
+                }
+            }
+            // Cooperative fetch decision: only the instance that sees a stale or
+            // absent cache actually hits the aggressively-rate-limited endpoint.
+            if (age > root.coopTtlMs) {
+                loadCredentials()
+            } else {
+                root.isLoading = false
+                // Fresh data exists — if we were stuck in rate-limit backoff, stand
+                // down rather than keep poking the throttled endpoint. The per-account
+                // usage limit isn't ours alone to clear, but the data is here anyway.
+                if (root.hasRateLimitError) {
+                    console.log("Claude Usage: Fresh cache during rate limit — clearing backoff")
+                    root.hasRateLimitError = false
+                    root.rateLimitRetryCount = 0
+                    root.rateLimitRetryMs = 0
                 }
             }
         }
@@ -205,7 +243,7 @@ PlasmoidItem {
             timestamp: Date.now()
         }
         var json = JSON.stringify(cache)
-        cacheWriter.connectSource("echo '" + json.replace(/'/g, "'\\''") + "' > " + root.cacheFilePath)
+        cacheWriter.connectSource("mkdir -p " + root.cacheDir + " && echo '" + json.replace(/'/g, "'\\''") + "' > " + root.cacheFilePath)
     }
 
     // Stale checker - updates isStale flag periodically
@@ -353,7 +391,12 @@ PlasmoidItem {
         onTriggered: statusCacheReader.connectSource("cat " + root.statusCacheFilePath + " 2>/dev/null")
     }
 
-    // Token watcher - polls credentials file during rate limit to detect token refresh
+    // Token watcher - while we're stalled (token expired OR rate limited), poll the
+    // credentials file every 30s for a token rotation by Claude Code. A fresh token
+    // fixes a 401 (expired/invalid auth), so we recover from that immediately. It
+    // does NOT fix a 429: the usage endpoint's limit is per-account, not per-token,
+    // so we only adopt the token for the next scheduled backoff retry and keep
+    // backing off — no reset, no forced hit.
     Plasma5Support.DataSource {
         id: tokenWatcher
         engine: "executable"
@@ -369,12 +412,18 @@ PlasmoidItem {
                         ? ((creds.tokens || {}).access_token || "")
                         : ((creds.claudeAiOauth || {}).accessToken || "")
                     if (newToken && newToken !== root.accessToken) {
-                        console.log("Claude Usage: New token detected! Resetting rate limit state.")
                         root.accessToken = newToken
-                        root.hasRateLimitError = false
-                        root.rateLimitRetryCount = 0
-                        root.lastFetchTime = 0
-                        fetchUsageFromApi(true)
+                        if (root.hasTokenError) {
+                            // A fresh token clears an expired-auth (401) stall — recover now.
+                            console.log("Claude Usage: New token detected — recovering from token error.")
+                            root.hasTokenError = false
+                            root.lastFetchTime = 0
+                            fetchUsageFromApi(true)
+                        } else {
+                            // Rate-limited (429): adopt the token for the next backoff
+                            // retry, but don't reset the backoff or force a request.
+                            console.log("Claude Usage: New token adopted during rate limit — backoff preserved.")
+                        }
                     }
                 } catch (e) {
                     console.log("Claude Usage: Token watcher parse error:", e)
@@ -386,7 +435,7 @@ PlasmoidItem {
     Timer {
         id: tokenWatchTimer
         interval: 30000  // check every 30 seconds
-        running: root.hasRateLimitError && !root.baseUrl
+        running: (root.hasTokenError || root.hasRateLimitError) && !root.baseUrl
         repeat: true
         onTriggered: {
             tokenWatcher.connectSource(root.isCodex
@@ -846,6 +895,15 @@ PlasmoidItem {
         root.rateLimitRetryCount = 0
         root.rateLimitRetryMs = 0
         loadCredentials()
+    }
+
+    // Cooperative refresh — the entry point for every automatic poll (timers,
+    // backoff retries, startup). Reads the shared/synced cache first and only
+    // hits the network when it's stale (see cacheReader.onNewData), collapsing
+    // N instances/machines on one account to ~one request per interval. Manual
+    // refresh() deliberately bypasses this and forces a live fetch.
+    function coopRefresh() {
+        cacheReader.connectSource("cat " + root.cacheFilePath + " 2>/dev/null")
     }
 
     // Compact representation (panel)
@@ -1870,26 +1928,24 @@ PlasmoidItem {
         repeat: true
         onTriggered: {
             console.log("Claude Usage: Backoff retry, interval:", interval/1000, "s")
-            loadCredentials()
+            coopRefresh()
         }
     }
 
-    // Use retry-after header if available, otherwise fallback to 5min steps (capped at 15min)
+    // Use retry-after header if available; otherwise fall back to 5min steps.
+    // This endpoint sends no retry-after, so the fallback governs in practice.
+    // Capped at 30min: a tripped usage limit is known to persist for tens of
+    // minutes, so poking it more often just adds load without recovering sooner.
     readonly property int rateLimitBackoffMs: root.rateLimitRetryMs > 0
         ? root.rateLimitRetryMs + 10000  // retry-after + 10s buffer
-        : Math.min((root.rateLimitRetryCount + 1) * 300000, 900000)
+        : Math.min((root.rateLimitRetryCount + 1) * 300000, 1800000)
 
     Timer {
         id: refreshTimer
-        interval: {
-            if (root.inSlowPollingMode) {
-                return Math.max(Plasmoid.configuration.slowPollingInterval || 5, 1) * 60000
-            }
-            return Math.max(Plasmoid.configuration.refreshInterval || 5, 1) * 60000
-        }
+        interval: root.effectiveRefreshMs
         running: !root.hasRateLimitError && !root.inLowPowerMode
         repeat: true
-        onTriggered: loadCredentials()
+        onTriggered: coopRefresh()
     }
 
     // Timer to resume polling once the session reset time passes (low power mode)
@@ -1902,7 +1958,7 @@ PlasmoidItem {
             if (root.sessionResetTime && new Date() >= root.sessionResetTime) {
                 console.log("Claude Usage: Session reset time reached, resuming polling")
                 root.inLowPowerMode = false
-                loadCredentials()
+                coopRefresh()
             }
         }
     }
@@ -2071,8 +2127,16 @@ PlasmoidItem {
             root.weeklyWindowMs = root.defaultWeeklyWindowMs
             root.sessionResetTime = null
             root.weeklyResetTime = null
-            cacheReader.connectSource("cat " + root.cacheFilePath + " 2>/dev/null")
-            refresh()
+            // Clean slate for the new provider: drop the old provider's success
+            // timestamp (so its cache can apply), throttle window, and error state.
+            root.lastSuccessTime = 0
+            root.lastFetchTime = 0
+            root.hasTokenError = false
+            root.hasRateLimitError = false
+            root.hasServerError = false
+            root.rateLimitRetryCount = 0
+            root.rateLimitRetryMs = 0
+            coopRefresh()
         }
     }
 
@@ -2088,10 +2152,11 @@ PlasmoidItem {
         console.log("Claude Usage: Widget loaded")
         var iconSource = Qt.resolvedUrl("../icons/claude-usage-widget.svg").toString().replace("file://", "")
         iconInstaller.connectSource("bash -c 'ICON_DIR=${XDG_DATA_HOME:-$HOME/.local/share}/icons/hicolor/scalable/apps && mkdir -p $ICON_DIR && cp \"" + iconSource + "\" $ICON_DIR/claude-usage-widget.svg && chmod 644 $ICON_DIR/claude-usage-widget.svg 2>/dev/null'")
-        cacheReader.connectSource("cat " + root.cacheFilePath + " 2>/dev/null")
         if (root.statusEnabled)
             statusCacheReader.connectSource("cat " + root.statusCacheFilePath + " 2>/dev/null")
-        loadCredentials()
+        // Cooperative startup: show any fresh cache and only fetch if it's stale,
+        // so a plasmashell restart doesn't fire every instance at the endpoint at once.
+        coopRefresh()
     }
 
     // Only use custom background on desktop, panel keeps default Plasma background
