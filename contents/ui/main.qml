@@ -1311,9 +1311,17 @@ PlasmoidItem {
         Layout.minimumWidth: Kirigami.Units.gridUnit * 14
         Layout.minimumHeight: Kirigami.Units.gridUnit * 16
         Layout.preferredWidth: Kirigami.Units.gridUnit * 16
-        Layout.preferredHeight: Kirigami.Units.gridUnit * 18
+        // Grow the pane to fit the content instead of clamping to a fixed
+        // height — otherwise top cards (status/error banners) push the lower
+        // rows and footer off the bottom edge. anchors.fill forces the column
+        // to the Item's height, but its implicitHeight still reflects the
+        // natural content height, so we can size to it. Width is fixed, so
+        // wrapping labels can't create a binding loop through height.
+        Layout.preferredHeight: Math.max(Kirigami.Units.gridUnit * 18,
+            contentColumn.implicitHeight + Kirigami.Units.largeSpacing * 2)
 
         ColumnLayout {
+            id: contentColumn
             anchors.fill: parent
             anchors.margins: Kirigami.Units.largeSpacing
             spacing: Kirigami.Units.mediumSpacing
