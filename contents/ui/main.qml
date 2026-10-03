@@ -1,5 +1,6 @@
 import QtQuick
 import QtQuick.Layouts
+import QtCore
 import org.kde.plasma.plasmoid
 import org.kde.plasma.components as PlasmaComponents
 import org.kde.kirigami as Kirigami
@@ -117,8 +118,16 @@ PlasmoidItem {
     readonly property bool statusHasIssue: root.statusIndicator !== "none" && root.statusIndicator !== ""
     // Claude's status page is irrelevant to a Codex (OpenAI) instance.
     readonly property bool statusEnabled: Plasmoid.configuration.showStatus !== false && !root.isCodex
-    readonly property string statusCacheFilePath: "$HOME/.local/share/claude-status-cache.json"
+    readonly property string statusCacheFilePath: root.homeDir + "/.local/share/claude-status-cache.ini"
     readonly property int statusTtlMs: 120000  // one network poll per machine per 2 min, shared
+
+    // Absolute home directory. Config strings use "$HOME/..." or "~/..." (they
+    // were originally shell-expanded); expandHome() resolves them for QtCore
+    // Settings, which needs a real path.
+    readonly property string homeDir: StandardPaths.writableLocation(StandardPaths.HomeLocation).toString().replace(/^file:\/\//, "")
+    function expandHome(p) {
+        return p.replace(/^\$HOME(?=\/|$)/, root.homeDir).replace(/^~(?=\/|$)/, root.homeDir)
+    }
 
     // Low power mode and slow polling state
     property bool inLowPowerMode: false
@@ -150,77 +159,80 @@ PlasmoidItem {
     // point: same-account instances on either computer read one file, so only
     // whichever instance sees a stale cache actually hits the aggressively
     // rate-limited usage endpoint (see coopRefresh / coopTtlMs).
-    readonly property string cacheDir: (root.isCodex ? codexBaseFolder : claudeBaseFolder) + "/.plasma-usage-widget"
-    readonly property string cacheFilePath: cacheDir + "/usage-cache-" + cacheSourceId + ".json"
+    readonly property string cacheDir: expandHome(root.isCodex ? codexBaseFolder : claudeBaseFolder) + "/.plasma-usage-widget"
+    readonly property string cacheFilePath: cacheDir + "/usage-cache-" + cacheSourceId + ".ini"
 
-    // Cache writer - saves last successful data to file
-    Plasma5Support.DataSource {
-        id: cacheWriter
-        engine: "executable"
-        connectedSources: []
-        onNewData: function(sourceName, data) { disconnectSource(sourceName) }
+    // Usage cache store. The whole record is one JSON string under a single key
+    // so it stays atomic and the parse code is shared with the API path.
+    //
+    // Why QtCore Settings and not a shell `echo > file`: the Plasma5Support
+    // executable engine keys its sources by the command string, and every
+    // DataSource in the process grows a permanent property per unique name it
+    // ever sees (QQmlPropertyMap can't drop keys). A payload-bearing command is
+    // a new name every write, which leaks memory and freezes plasmashell with
+    // O(N^2) metaobject rebuilds. See issues/001. Settings takes the payload as
+    // a *value*, so the shell is never involved.
+    Settings {
+        id: usageCache
+        location: "file://" + root.cacheFilePath
     }
 
-    // Cache reader - shared coordination point for cooperative polling. Reached
-    // via coopRefresh() on every automatic tick: it applies any fresher cached
-    // data for display, then decides whether THIS instance should hit the network
-    // (cache stale) or stand down (another instance/machine refreshed recently).
-    Plasma5Support.DataSource {
-        id: cacheReader
-        engine: "executable"
-        connectedSources: []
-
-        onNewData: function(sourceName, data) {
-            var stdout = (data["stdout"] || "").trim()
-            disconnectSource(sourceName)
-            var age = Number.POSITIVE_INFINITY
-            if (stdout.length > 10) {
-                try {
-                    var cache = JSON.parse(stdout)
-                    age = Date.now() - (cache.timestamp || 0)
-                    // Display cache under 24h, but only when it's newer than what
-                    // we already hold — never downgrade our own fresh fetch, and
-                    // don't flag firsthand data as "from cache".
-                    if (age < 86400000 && (cache.timestamp || 0) > root.lastSuccessTime) {
-                        root.sessionUsagePercent = cache.session || 0
-                        root.weeklyUsagePercent = cache.weekly || 0
-                        root.modelUsages = cache.models || []
-                        root.planName = cache.plan || ""
-                        root.sessionResetTime = cache.sessionResetTs ? new Date(cache.sessionResetTs) : null
-                        root.weeklyResetTime = cache.weeklyResetTs ? new Date(cache.weeklyResetTs) : null
-                        root.sessionWindowMs = cache.sessionWindowMs || root.defaultSessionWindowMs
-                        root.weeklyWindowMs = cache.weeklyWindowMs || root.defaultWeeklyWindowMs
-                        root.sessionAvailable = cache.sessionAvailable !== false
-                        root.weeklyAvailable = cache.weeklyAvailable !== false
-                        root.spendInfo = cache.spendInfo || null
-                        root.codexCredits = cache.codexCredits || null
-                        root.codexBlocked = cache.codexBlocked === true
-                        root.lastSuccessTime = cache.timestamp
-                        root.lastUpdateTime = cache.timestamp
-                        root.lastUpdateFromCache = true
-                        root.isStale = age > root.staleThresholdMs
-                        console.log("Claude Usage: Adopted cache, age:", Math.round(age/60000), "min, stale:", root.isStale)
-                    }
-                } catch (e) {
-                    console.log("Claude Usage: Cache parse error:", e)
-                    age = Number.POSITIVE_INFINITY
+    // Shared coordination point for cooperative polling. Reached via
+    // coopRefresh() on every automatic tick: it applies any fresher cached
+    // data for display, then decides whether THIS instance should hit the
+    // network (cache stale) or stand down (another instance/machine refreshed
+    // recently). sync() first so a write from another machine (via the synced
+    // folder) is seen; same-process instances share the store already.
+    function applyUsageCache() {
+        usageCache.sync()
+        var stdout = String(usageCache.value("json", "")).trim()
+        var age = Number.POSITIVE_INFINITY
+        if (stdout.length > 10) {
+            try {
+                var cache = JSON.parse(stdout)
+                age = Date.now() - (cache.timestamp || 0)
+                // Display cache under 24h, but only when it's newer than what
+                // we already hold — never downgrade our own fresh fetch, and
+                // don't flag firsthand data as "from cache".
+                if (age < 86400000 && (cache.timestamp || 0) > root.lastSuccessTime) {
+                    root.sessionUsagePercent = cache.session || 0
+                    root.weeklyUsagePercent = cache.weekly || 0
+                    root.modelUsages = cache.models || []
+                    root.planName = cache.plan || ""
+                    root.sessionResetTime = cache.sessionResetTs ? new Date(cache.sessionResetTs) : null
+                    root.weeklyResetTime = cache.weeklyResetTs ? new Date(cache.weeklyResetTs) : null
+                    root.sessionWindowMs = cache.sessionWindowMs || root.defaultSessionWindowMs
+                    root.weeklyWindowMs = cache.weeklyWindowMs || root.defaultWeeklyWindowMs
+                    root.sessionAvailable = cache.sessionAvailable !== false
+                    root.weeklyAvailable = cache.weeklyAvailable !== false
+                    root.spendInfo = cache.spendInfo || null
+                    root.codexCredits = cache.codexCredits || null
+                    root.codexBlocked = cache.codexBlocked === true
+                    root.lastSuccessTime = cache.timestamp
+                    root.lastUpdateTime = cache.timestamp
+                    root.lastUpdateFromCache = true
+                    root.isStale = age > root.staleThresholdMs
+                    console.log("Claude Usage: Adopted cache, age:", Math.round(age/60000), "min, stale:", root.isStale)
                 }
+            } catch (e) {
+                console.log("Claude Usage: Cache parse error:", e)
+                age = Number.POSITIVE_INFINITY
             }
-            // Cooperative fetch decision: only the instance that sees a stale or
-            // absent cache actually hits the aggressively-rate-limited endpoint.
-            if (age > root.coopTtlMs) {
-                loadCredentials()
-            } else {
-                root.isLoading = false
-                // Fresh data exists — if we were stuck in rate-limit backoff, stand
-                // down rather than keep poking the throttled endpoint. The per-account
-                // usage limit isn't ours alone to clear, but the data is here anyway.
-                if (root.hasRateLimitError) {
-                    console.log("Claude Usage: Fresh cache during rate limit — clearing backoff")
-                    root.hasRateLimitError = false
-                    root.rateLimitRetryCount = 0
-                    root.rateLimitRetryMs = 0
-                }
+        }
+        // Cooperative fetch decision: only the instance that sees a stale or
+        // absent cache actually hits the aggressively-rate-limited endpoint.
+        if (age > root.coopTtlMs) {
+            loadCredentials()
+        } else {
+            root.isLoading = false
+            // Fresh data exists — if we were stuck in rate-limit backoff, stand
+            // down rather than keep poking the throttled endpoint. The per-account
+            // usage limit isn't ours alone to clear, but the data is here anyway.
+            if (root.hasRateLimitError) {
+                console.log("Claude Usage: Fresh cache during rate limit — clearing backoff")
+                root.hasRateLimitError = false
+                root.rateLimitRetryCount = 0
+                root.rateLimitRetryMs = 0
             }
         }
     }
@@ -242,8 +254,8 @@ PlasmoidItem {
             codexBlocked: root.codexBlocked,
             timestamp: Date.now()
         }
-        var json = JSON.stringify(cache)
-        cacheWriter.connectSource("mkdir -p " + root.cacheDir + " && echo '" + json.replace(/'/g, "'\\''") + "' > " + root.cacheFilePath)
+        usageCache.setValue("json", JSON.stringify(cache))
+        usageCache.sync()
     }
 
     // Stale checker - updates isStale flag periodically
@@ -271,41 +283,34 @@ PlasmoidItem {
         return Kirigami.Theme.neutralTextColor  // minor / anything else
     }
 
-    // Shared-cache writer/reader. Any instance may write; all read the same file.
-    Plasma5Support.DataSource {
-        id: statusCacheWriter
-        engine: "executable"
-        connectedSources: []
-        onNewData: function(sourceName, data) { disconnectSource(sourceName) }
+    // Shared status cache. Any instance may write; all read the same file.
+    Settings {
+        id: statusCache
+        location: "file://" + root.statusCacheFilePath
     }
 
-    Plasma5Support.DataSource {
-        id: statusCacheReader
-        engine: "executable"
-        connectedSources: []
-        onNewData: function(sourceName, data) {
-            var stdout = (data["stdout"] || "").trim()
-            disconnectSource(sourceName)
-            var age = Number.POSITIVE_INFINITY
-            if (stdout.length > 5) {
-                try {
-                    var cache = JSON.parse(stdout)
-                    age = Date.now() - (cache.timestamp || 0)
-                    // Apply whatever the cache holds so the UI reflects the latest
-                    // known state even when it's this instance's turn to refresh.
-                    root.statusIndicator = cache.indicator || "none"
-                    root.statusDescription = cache.description || ""
-                    root.statusIncidents = cache.incidents || []
-                    root.statusLastFetch = cache.timestamp || 0
-                } catch (e) {
-                    console.log("Claude Usage: Status cache parse error:", e)
-                    age = Number.POSITIVE_INFINITY
-                }
+    function applyStatusCache() {
+        statusCache.sync()
+        var stdout = String(statusCache.value("json", "")).trim()
+        var age = Number.POSITIVE_INFINITY
+        if (stdout.length > 5) {
+            try {
+                var cache = JSON.parse(stdout)
+                age = Date.now() - (cache.timestamp || 0)
+                // Apply whatever the cache holds so the UI reflects the latest
+                // known state even when it's this instance's turn to refresh.
+                root.statusIndicator = cache.indicator || "none"
+                root.statusDescription = cache.description || ""
+                root.statusIncidents = cache.incidents || []
+                root.statusLastFetch = cache.timestamp || 0
+            } catch (e) {
+                console.log("Claude Usage: Status cache parse error:", e)
+                age = Number.POSITIVE_INFINITY
             }
-            // Cooperative TTL: only the instance that sees stale/absent cache polls.
-            if (age > root.statusTtlMs)
-                fetchStatus()
         }
+        // Cooperative TTL: only the instance that sees stale/absent cache polls.
+        if (age > root.statusTtlMs)
+            fetchStatus()
     }
 
     function saveStatusCache() {
@@ -315,8 +320,8 @@ PlasmoidItem {
             incidents: root.statusIncidents,
             timestamp: root.statusLastFetch
         }
-        var json = JSON.stringify(cache)
-        statusCacheWriter.connectSource("echo '" + json.replace(/'/g, "'\\''") + "' > " + root.statusCacheFilePath)
+        statusCache.setValue("json", JSON.stringify(cache))
+        statusCache.sync()
     }
 
     // Step 1: tiny status.json (~200 bytes) for the overall indicator.
@@ -388,7 +393,7 @@ PlasmoidItem {
         interval: 60000
         running: root.statusEnabled
         repeat: true
-        onTriggered: statusCacheReader.connectSource("cat " + root.statusCacheFilePath + " 2>/dev/null")
+        onTriggered: applyStatusCache()
     }
 
     // Token watcher - while we're stalled (token expired OR rate limited), poll the
@@ -528,18 +533,6 @@ PlasmoidItem {
     // real "claude-code/<version>" agent: impersonating the official client risks
     // the account being flagged. An identifiable agent is the safer middle ground.
     property string userAgent: "plasma-claude-usage-widget"
-
-    // Data source for launching claude in terminal
-    Plasma5Support.DataSource {
-        id: claudeLauncher
-        engine: "executable"
-        connectedSources: []
-
-        onNewData: function(sourceName, data) {
-            disconnectSource(sourceName)
-            console.log("Claude Usage: Terminal launched")
-        }
-    }
 
     function loadCredentials() {
         root.isLoading = true
@@ -899,11 +892,11 @@ PlasmoidItem {
 
     // Cooperative refresh — the entry point for every automatic poll (timers,
     // backoff retries, startup). Reads the shared/synced cache first and only
-    // hits the network when it's stale (see cacheReader.onNewData), collapsing
+    // hits the network when it's stale (see applyUsageCache), collapsing
     // N instances/machines on one account to ~one request per interval. Manual
     // refresh() deliberately bypasses this and forces a live fetch.
     function coopRefresh() {
-        cacheReader.connectSource("cat " + root.cacheFilePath + " 2>/dev/null")
+        applyUsageCache()
     }
 
     // Compact representation (panel)
@@ -1462,16 +1455,12 @@ PlasmoidItem {
                         font.bold: true
                     }
 
-                    PlasmaComponents.Button {
-                        text: root.isCodex ? i18n.tr("Open Codex") : i18n.tr("Open Claude")
-                        icon.name: "utilities-terminal"
-                        onClicked: {
-                            if (root.isCodex) {
-                                claudeLauncher.connectSource("bash -c 'cd $HOME && if command -v konsole >/dev/null; then konsole --hold -e bash -lc \"codex login\"; elif command -v gnome-terminal >/dev/null; then gnome-terminal -- bash -lc \"codex login; exec bash\"; elif command -v xfce4-terminal >/dev/null; then xfce4-terminal --hold -x bash -lc \"codex login\"; elif command -v xterm >/dev/null; then xterm -hold -e bash -lc \"codex login\"; fi &'")
-                            } else {
-                                claudeLauncher.connectSource("bash -c 'cd $HOME && if command -v konsole >/dev/null; then konsole --hold -e env -u CLAUDECODE bash -lc claude; elif command -v gnome-terminal >/dev/null; then gnome-terminal -- env -u CLAUDECODE bash -lc \"claude; exec bash\"; elif command -v xfce4-terminal >/dev/null; then xfce4-terminal --hold -e \"env -u CLAUDECODE bash -lc claude\"; elif command -v xterm >/dev/null; then xterm -hold -e env -u CLAUDECODE bash -lc claude; fi &'")
-                            }
-                        }
+                    PlasmaComponents.Label {
+                        text: root.isCodex ? i18n.tr("Run 'codex login' to log in") : i18n.tr("Run 'claude' to log in")
+                        font.pixelSize: Kirigami.Theme.smallFont.pixelSize
+                        color: Kirigami.Theme.negativeTextColor
+                        wrapMode: Text.WordWrap
+                        Layout.fillWidth: true
                     }
                 }
             }
@@ -2161,7 +2150,7 @@ PlasmoidItem {
         var iconSource = Qt.resolvedUrl("../icons/claude-usage-widget.svg").toString().replace("file://", "")
         iconInstaller.connectSource("bash -c 'ICON_DIR=${XDG_DATA_HOME:-$HOME/.local/share}/icons/hicolor/scalable/apps && mkdir -p $ICON_DIR && cp \"" + iconSource + "\" $ICON_DIR/claude-usage-widget.svg && chmod 644 $ICON_DIR/claude-usage-widget.svg 2>/dev/null'")
         if (root.statusEnabled)
-            statusCacheReader.connectSource("cat " + root.statusCacheFilePath + " 2>/dev/null")
+            applyStatusCache()
         // Cooperative startup: show any fresh cache and only fetch if it's stale,
         // so a plasmashell restart doesn't fire every instance at the endpoint at once.
         coopRefresh()
