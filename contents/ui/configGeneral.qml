@@ -60,21 +60,28 @@ KCM.SimpleKCM {
 
     // --- Accounts model -------------------------------------------------------
     // The dialog edits a ListModel; every change serializes back to cfg_accounts.
+    // Plasma's config dialog assigns the cfg_* values AFTER the page is created,
+    // so the model is (re)loaded from onCfg_accountsChanged, not onCompleted.
+    // lastSerialized stops our own saveAccounts() write from reloading the model.
     ListModel { id: accountsModel }
-    property bool accountsLoaded: false
+    property string lastSerialized: ""
 
-    Component.onCompleted: {
+    onCfg_accountsChanged: loadAccounts()
+    Component.onCompleted: loadAccounts()
+
+    function loadAccounts() {
+        if (cfg_accounts === lastSerialized && accountsModel.count > 0) return
+        lastSerialized = cfg_accounts
         var list = Utils.parseAccounts(cfg_accounts)
             || Utils.accountFromLegacy({
                 provider: cfg_provider, claudeBaseFolder: cfg_claudeBaseFolder,
                 codexBaseFolder: cfg_codexBaseFolder, baseUrl: cfg_baseUrl, apiKey: cfg_apiKey
             })
+        accountsModel.clear()
         for (var i = 0; i < list.length; i++) accountsModel.append(list[i])
-        accountsLoaded = true
     }
 
     function saveAccounts() {
-        if (!accountsLoaded) return
         var list = []
         for (var i = 0; i < accountsModel.count; i++) {
             var a = accountsModel.get(i)
@@ -82,7 +89,8 @@ KCM.SimpleKCM {
                 provider: a.provider, folder: a.folder, label: a.label, baseUrl: a.baseUrl, apiKey: a.apiKey
             }))
         }
-        cfg_accounts = JSON.stringify(list)
+        lastSerialized = JSON.stringify(list)
+        cfg_accounts = lastSerialized
     }
 
     function setAccountField(index, role, value) {

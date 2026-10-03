@@ -6,15 +6,47 @@ This is a KDE Plasma 6 widget that displays Claude Code usage statistics (sessio
 
 ## Architecture
 
-The widget is **pure QML** with no external dependencies:
+The widget is **pure QML** with no external dependencies. One widget instance
+tracks any number of accounts (Claude and/or Codex).
 
-1. **Credentials reading**: Uses `Plasma5Support.DataSource` with "executable" engine to run `cat $HOME/.claude/.credentials.json`
-2. **API calls**: Uses QML's built-in `XMLHttpRequest` to call Anthropic's OAuth usage API
-3. **UI**: Standard Plasma/Kirigami components
+1. **Accounts**: `Plasmoid.configuration.accounts` is a JSON list of
+   `{provider, folder, label, baseUrl, apiKey}`. Each entry becomes an
+   `Account.qml` object (via an `Instantiator` in `main.qml`) that owns its
+   usage state, polling, backoff and cache. The old single-account keys
+   (`provider`, `claudeBaseFolder`, ...) are read once and migrated.
+2. **Credentials reading**: the widget's ONLY shell access. One
+   `CredentialsReader.qml` (`Plasma5Support.DataSource`, executable engine) runs
+   `cat <folder>/.credentials.json` (or `auth.json`) per account. Source names
+   must stay a small fixed set — see the rule below.
+3. **API calls**: QML `XMLHttpRequest` to the Anthropic/OpenAI usage endpoints
+   and status.claude.com.
+4. **Caches**: QtCore `Settings` (INI files), never the shell. Per-account
+   usage cache in `<folder>/.plasma-usage-widget/usage-cache-<id>.ini` (synced
+   between machines, used for cooperative polling); shared status cache in
+   `~/.local/share/claude-status-cache.ini`.
+5. **UI**: `PanelMetric.qml` (one figure, text/ring/bar), `PanelAccount.qml`
+   (one account in the panel), `AccountCard.qml` (one account in the popup);
+   `main.qml` composes them and holds the global service status.
+   `Utils.js` has the pure helpers.
+
+### Rule: executable DataSource names must be fixed strings
+
+The Plasma5Support executable engine keys sources by command string, and every
+DataSource on the shared engine permanently grows a `QQmlPropertyMap` property
+per unique name it ever sees (keys can't be removed). A command that embeds data
+or a timestamp is a new name every call → unbounded memory and O(N²) metaobject
+rebuilds that freeze plasmashell (`issues/001`). Never pass data through a
+command string; use `Settings` for persistence.
 
 ## Key Files
 
-- `contents/ui/main.qml` - All widget logic and UI
+- `contents/ui/main.qml` - composition, account factory, Claude service status
+- `contents/ui/Account.qml` - per-account state, fetch, backoff, cache
+- `contents/ui/CredentialsReader.qml` - the single shell reader
+- `contents/ui/PanelMetric.qml`, `PanelAccount.qml`, `AccountCard.qml` - UI pieces
+- `contents/ui/Utils.js` - formatting + account-config helpers
+- `contents/ui/configGeneral.qml` - settings page (account list editor)
+- `contents/config/main.xml` - config schema
 - `contents/icons/claude.svg` - Claude logo (orange #D97757)
 - `metadata.json` - Plasma widget metadata
 - `install.sh` - Installation script
@@ -81,9 +113,10 @@ Claude Code stores OAuth credentials in `~/.claude/.credentials.json`:
 
 ## Common Issues
 
-- **StandardPaths not working**: Use `$HOME` environment variable instead
+- **StandardPaths**: `QtCore.StandardPaths.writableLocation(HomeLocation)` works in Qt 6 and is how `homeDir` is resolved; config strings still use `$HOME/...` and go through `Utils.expandHome()`
 - **API returns 401**: Make sure `anthropic-beta` header is included
 - **Widget not updating**: Check if credentials file exists and is readable
+- **plasmashell slowly leaking / freezing**: look for an executable DataSource whose source name varies (see the rule under Architecture)
 
 ## Publishing
 

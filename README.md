@@ -8,6 +8,7 @@ A KDE Plasma 6 widget that displays your Claude Code usage statistics in the tas
 
 - **Compact Panel Display**: Shows session and weekly usage percentages right in your taskbar
   ![Panel](screenshots/panel.png)
+- **Multiple Accounts**: One widget tracks any number of Claude and OpenAI Codex accounts side by side (each with its own credentials folder)
 - **Color-coded Indicators**: Green (<50%), Yellow (<80%), Red (≥80%)
 - **Detailed Popup**: Click to see full statistics
   - Session and weekly usage with progress bars
@@ -16,7 +17,7 @@ A KDE Plasma 6 widget that displays your Claude Code usage statistics in the tas
   - Your subscription plan badge
 - **Configurable Refresh**: Default 5 min polling (adjustable in settings)
 - **Smart Rate Limit Handling**: Uses `retry-after` header, exponential backoff, and token watcher for automatic recovery
-- **Local Cache**: Remembers last data on restart (up to 24h)
+- **Local Cache**: Remembers last data on restart (up to 24h); instances sharing a synced config folder coordinate so only one polls
 - **Stale Detection**: Widget dims when data is outdated
 - **Error Handling**: Clear messages when not logged in, token expired, or rate limited
 - **Custom API Support**: Optional proxy/gateway with custom base URL and API key
