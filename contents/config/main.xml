@@ -10,16 +10,21 @@
             <label>UI Language</label>
             <default>system</default>
         </entry>
+        <entry name="accounts" type="String">
+            <label>Tracked accounts as a JSON list of {provider, folder, label, baseUrl, apiKey}</label>
+            <default></default>
+        </entry>
+        <!-- Legacy single-account keys. Read once to migrate into "accounts"; no longer edited. -->
         <entry name="provider" type="String">
-            <label>Usage provider (claude or codex)</label>
+            <label>Legacy: usage provider (claude or codex)</label>
             <default>claude</default>
         </entry>
         <entry name="claudeBaseFolder" type="String">
-            <label>Claude base folder (contains .credentials.json)</label>
+            <label>Legacy: Claude base folder (contains .credentials.json)</label>
             <default>$HOME/.claude</default>
         </entry>
         <entry name="codexBaseFolder" type="String">
-            <label>Codex base folder (contains auth.json)</label>
+            <label>Legacy: Codex base folder (contains auth.json)</label>
             <default>$HOME/.codex</default>
         </entry>
         <entry name="refreshInterval" type="Int">
@@ -59,12 +64,16 @@
             <default>true</default>
         </entry>
         <entry name="baseUrl" type="String">
-            <label>Custom API base URL (leave empty to use ~/.claude/.credentials.json)</label>
+            <label>Legacy: custom API base URL</label>
             <default></default>
         </entry>
         <entry name="apiKey" type="String">
-            <label>API key (required when custom base URL is set)</label>
+            <label>Legacy: API key for the custom base URL</label>
             <default></default>
+        </entry>
+        <entry name="showAccountLabels" type="Bool">
+            <label>Show account names next to the figures in the panel</label>
+            <default>false</default>
         </entry>
         <entry name="backgroundOpacity" type="Double">
             <label>Background opacity (0.0 = transparent, 1.0 = opaque)</label>
