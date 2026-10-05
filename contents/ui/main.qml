@@ -278,16 +278,21 @@ PlasmoidItem {
     // --- Full representation (popup) -------------------------------------------------
     fullRepresentation: Item {
         Layout.minimumWidth: Kirigami.Units.gridUnit * 14
-        Layout.minimumHeight: Kirigami.Units.gridUnit * 16
         Layout.preferredWidth: Kirigami.Units.gridUnit * 16
-        // Grow the pane to fit the content instead of clamping to a fixed
-        // height — otherwise top cards (status/error banners) push the lower
-        // rows and footer off the bottom edge. anchors.fill forces the column
-        // to the Item's height, but its implicitHeight still reflects the
-        // natural content height, so we can size to it. Width is fixed, so
-        // wrapping labels can't create a binding loop through height.
-        Layout.preferredHeight: Math.max(Kirigami.Units.gridUnit * 18,
+        // Size the pane to its content. contentColumn is anchored to the Item,
+        // but its implicitHeight still reflects the natural content height.
+        // Width is fixed, so wrapping labels can't create a binding loop
+        // through height.
+        //
+        // The minimum tracks the content too (capped to the screen): Plasma
+        // saves the popup size in the applet config (popupHeight) and from
+        // then on ignores the preferred size, so a size saved when the widget
+        // showed less would clip the cards. The minimum is always enforced.
+        readonly property real contentHeight: Math.max(Kirigami.Units.gridUnit * 18,
             contentColumn.implicitHeight + Kirigami.Units.largeSpacing * 2)
+        Layout.preferredHeight: contentHeight
+        Layout.minimumHeight: Math.min(contentHeight, Math.max(Kirigami.Units.gridUnit * 16,
+            Screen.desktopAvailableHeight * 0.75))
 
         ColumnLayout {
             id: contentColumn
@@ -380,36 +385,52 @@ PlasmoidItem {
                 }
             }
 
-            // One card per account, separated by rules
-            Repeater {
-                model: root.accounts
+            // Cards scroll when the popup is shorter than the content (many
+            // accounts, small screen, or a popup size Plasma saved earlier).
+            PlasmaComponents.ScrollView {
+                id: cardScroll
+                Layout.fillWidth: true
+                Layout.fillHeight: true
+                Layout.preferredHeight: cardColumn.implicitHeight
+                contentWidth: availableWidth
+
                 ColumnLayout {
-                    id: cardWrap
-                    required property var modelData
-                    Layout.fillWidth: true
+                    id: cardColumn
+                    width: cardScroll.availableWidth
                     spacing: Kirigami.Units.mediumSpacing
 
-                    Rectangle {
-                        Layout.fillWidth: true
-                        Layout.preferredHeight: 1
-                        color: Kirigami.Theme.disabledTextColor
-                        opacity: 0.3
+                    // One card per account, separated by rules
+                    Repeater {
+                        model: root.accounts
+                        ColumnLayout {
+                            id: cardWrap
+                            required property var modelData
+                            Layout.fillWidth: true
+                            spacing: Kirigami.Units.mediumSpacing
+
+                            Rectangle {
+                                Layout.fillWidth: true
+                                Layout.preferredHeight: 1
+                                color: Kirigami.Theme.disabledTextColor
+                                opacity: 0.3
+                            }
+
+                            AccountCard {
+                                account: cardWrap.modelData
+                                i18n: i18n
+                                tick: root.minuteTick
+                                showHeader: root.accounts.length > 1
+                            }
+                        }
                     }
 
-                    AccountCard {
-                        account: cardWrap.modelData
-                        i18n: i18n
-                        tick: root.minuteTick
-                        showHeader: root.accounts.length > 1
+                    PlasmaComponents.Label {
+                        visible: root.accounts.length === 0
+                        text: i18n.tr("No accounts configured")
+                        font.italic: true
+                        color: Kirigami.Theme.disabledTextColor
                     }
                 }
-            }
-
-            PlasmaComponents.Label {
-                visible: root.accounts.length === 0
-                text: i18n.tr("No accounts configured")
-                font.italic: true
-                color: Kirigami.Theme.disabledTextColor
             }
 
             // Rate limit warning
@@ -422,8 +443,6 @@ PlasmoidItem {
                 Layout.fillWidth: true
                 wrapMode: Text.WordWrap
             }
-
-            Item { Layout.fillHeight: true }
 
             // Footer
             Rectangle {
